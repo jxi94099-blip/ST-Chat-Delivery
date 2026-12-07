@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { sendDiscord, validateRequest } from '../client/discord.mjs';
 
-export const info = { id: 'chat-delivery', name: '聊天记录投递', version: '0.1.0', description: 'Discord 聊天存档投递与队列' };
+export const info = { id: 'chat-delivery', name: '聊天记录投递', version: '0.1.1', description: 'Discord 聊天存档投递与队列' };
 
 const jobPattern = /^[a-f0-9]{32}$/;
 const profilePattern = /^[a-f0-9]{64}$/;
@@ -30,7 +30,12 @@ async function writeJob(file, job) {
     }
 }
 
-export async function init(router, {
+export async function init(router) {
+    // Luker passes a host context as its second argument, including a storage API.
+    stopQueue = await createQueue(router);
+}
+
+export async function createQueue(router, {
     storage = fileURLToPath(new URL('./data/', import.meta.url)),
     deliver = sendDiscord,
 } = {}) {
@@ -133,11 +138,11 @@ export async function init(router, {
             if (job?.state === 'sending') await writeJob(file, interrupted);
         }
     }
-    stopQueue = async () => {
+    if (toSend.size) start();
+    return async () => {
         stopping = true;
         await worker;
     };
-    if (toSend.size) start();
 }
 
 export async function exit() {

@@ -1,4 +1,4 @@
-# 聊天记录投递 0.1.1
+# 聊天记录投递 0.1.2
 
 从酒馆魔法棒打开「聊天记录投递」。单聊显示当前角色的存档，群聊显示当前群的存档。每份存档首次手动投递时在 Discord 论坛建帖，后续投递回复原帖。
 
@@ -26,7 +26,9 @@ https://github.com/jxi94099-blip/ST-Chat-Delivery
 3. 确认 `config.yaml` 中已设置 `enableServerPlugins: true`，然后重启 Luker 后端。Docker 部署时重启对应容器。
 4. 刷新酒馆，在「聊天记录投递 → Discord 连接」选「VPS 转发」并保存。已通过 Git 安装的用户，可以在「服务端插件」列表点原条目的「更新」，然后重启后端。
 
-可在已登录的酒馆打开 `/api/plugins/chat-delivery/health`，用返回的版本号和 `queue: true` 核对服务端是否加载成功。
+可在已登录的酒馆打开 `/api/plugins/chat-delivery/health`。正常加载后会返回 `{"version":"0.1.1","queue":true}`。
+
+如果保存 VPS 连接时出现 404，请在「服务端插件」中把 `ST-Chat-Delivery` 更新到服务端 0.1.1，再重启 Luker 后端。此版本修复了 Luker 2.10 的服务端初始化兼容问题。若重启后健康检查仍是 404，核对运行中的后端配置是否开启 `enableServerPlugins`，并查看启动日志中 `chat-delivery` 的加载记录。
 
 ### VPS 服务端 · 原版 SillyTavern
 

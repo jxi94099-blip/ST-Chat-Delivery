@@ -1,14 +1,14 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { setTimeout as wait } from 'node:timers/promises';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { anchorAt, archiveDefaults, makeDelivery, nextFloors, readArchive, renameAttachments, selectFloors } from '../client/archive.mjs';
 import { sendDiscord, validateRequest } from '../client/discord.mjs';
-import { archiveKey, currentScope, listArchives, loadArchive } from '../client/host.mjs';
+import { archiveKey, checkVpsConnection, currentScope, listArchives, loadArchive } from '../client/host.mjs';
 import { emptyRecord, recordSuccess } from '../client/ledger.mjs';
-import { exit, init } from '../server/index.mjs';
+import { createQueue } from '../server/index.mjs';
 
 const user = mes => ({ is_user: true, mes });
 const role = mes => ({ is_user: false, mes });
@@ -142,9 +142,53 @@ function fakeRouter() {
     return { router, call };
 }
 
-test('VPS persists queue jobs across shutdown, prevents replays and isolates accounts', async t => {
+async function temporaryPluginDirectory(t) {
     const testDirectory = dirname(fileURLToPath(import.meta.url));
     const storage = await mkdtemp(join(testDirectory, '.queue-test-'));
+    t.after(async () => {
+        assert.equal(dirname(resolve(storage)), testDirectory);
+        await rm(storage, { recursive: true, force: true });
+    });
+    return storage;
+}
+
+test('installed plugin registers its health route when Luker passes a host storage API', async t => {
+    const root = await temporaryPluginDirectory(t);
+    const packagePath = new URL('../package.json', import.meta.url);
+    const { main, version } = JSON.parse(await readFile(packagePath, 'utf8'));
+    for (const file of [main, 'client/discord.mjs']) {
+        const destination = join(root, file);
+        await mkdir(dirname(destination), { recursive: true });
+        await copyFile(new URL(`../${file}`, import.meta.url), destination);
+    }
+    const plugin = await import(pathToFileURL(join(root, main)));
+    const { router, call } = fakeRouter();
+    await plugin.init(router, Object.freeze({
+        host: { name: 'luker', version: '2.10.0' },
+        storage: Object.freeze({ isInitialized: () => true }),
+    }));
+    try {
+        const response = await call('get /health', { root: 'alice' });
+        assert.equal(response.code, 200);
+        assert.deepEqual(response.body, { version, queue: true });
+    } finally {
+        await plugin.exit();
+    }
+});
+
+test('VPS connection check distinguishes a missing server plugin from a login failure', async () => {
+    const fail = status => async path => {
+        assert.equal(path, '/api/plugins/chat-delivery/health');
+        throw Object.assign(new Error('API error'), { status });
+    };
+    await assert.rejects(() => checkVpsConnection(fail(404)), /未加载.*VPS 服务端.*重启/);
+    await assert.rejects(() => checkVpsConnection(fail(403)), /重新登录/);
+    await assert.rejects(() => checkVpsConnection(async () => ({})), /缺少投递队列接口/);
+    assert.deepEqual(await checkVpsConnection(async () => ({ queue: true })), { queue: true });
+});
+
+test('VPS persists queue jobs across shutdown, prevents replays and isolates accounts', async t => {
+    const storage = await temporaryPluginDirectory(t);
     const firstId = '1'.repeat(32);
     const secondId = '2'.repeat(32);
     const interruptedId = '3'.repeat(32);
@@ -153,34 +197,34 @@ test('VPS persists queue jobs across shutdown, prevents replays and isolates acc
     const receipt = { threadId, guildId, messageId, webhookId: hookId };
     const uploads = [];
     let unblock;
+    let stopQueue;
     const paused = new Promise(resolve => { unblock = resolve; });
-    t.after(async () => {
+    try {
+        stopQueue = await createQueue(router, { storage, deliver: async item => { uploads.push(item.title); await paused; return { state: 'sent', receipt }; } });
+        assert.equal((await call('get /health')).code, 401);
+        assert.equal((await call('post /jobs', { root, body: { id: firstId, delivery: request } })).code, 202);
+        assert.equal((await call('post /jobs', { root, body: { id: secondId, delivery: { ...request, title: '续篇' } } })).code, 202);
+        assert.equal((await call('get /jobs/:id', { root: 'bob', params: { id: firstId } })).code, 404);
+        const stop = stopQueue();
         unblock();
-        await exit();
-        assert.equal(dirname(resolve(storage)), testDirectory);
-        await rm(storage, { recursive: true, force: true });
-    });
-    await init(router, { storage, deliver: async item => { uploads.push(item.title); await paused; return { state: 'sent', receipt }; } });
-    assert.equal((await call('get /health')).code, 401);
-    assert.equal((await call('post /jobs', { root, body: { id: firstId, delivery: request } })).code, 202);
-    assert.equal((await call('post /jobs', { root, body: { id: secondId, delivery: { ...request, title: '续篇' } } })).code, 202);
-    assert.equal((await call('get /jobs/:id', { root: 'bob', params: { id: firstId } })).code, 404);
-    const stop = exit();
-    unblock();
-    await stop;
-    assert.deepEqual(uploads, [request.title]);
-    const profile = (await readdir(storage))[0];
-    const saved = await readFile(join(storage, profile, `${firstId}.json`), 'utf8');
-    assert.doesNotMatch(saved, /webhooks|海上航行/);
-    await writeFile(join(storage, profile, `${interruptedId}.json`), '{"state":"sending"}');
-    await init(router, { storage, deliver: async item => { uploads.push(item.title); return { state: 'sent', receipt }; } });
-    assert.equal((await call('get /jobs/:id', { root, params: { id: interruptedId } })).body.state, 'unknown');
-    for (let attempt = 0; attempt < 20; attempt++) {
-        const status = await call('get /jobs/:id', { root, params: { id: secondId } });
-        if (status.body.state === 'sent') break;
-        await wait(5);
+        await stop;
+        assert.deepEqual(uploads, [request.title]);
+        const profile = (await readdir(storage))[0];
+        const saved = await readFile(join(storage, profile, `${firstId}.json`), 'utf8');
+        assert.doesNotMatch(saved, /webhooks|海上航行/);
+        await writeFile(join(storage, profile, `${interruptedId}.json`), '{"state":"sending"}');
+        stopQueue = await createQueue(router, { storage, deliver: async item => { uploads.push(item.title); return { state: 'sent', receipt }; } });
+        assert.equal((await call('get /jobs/:id', { root, params: { id: interruptedId } })).body.state, 'unknown');
+        for (let attempt = 0; attempt < 20; attempt++) {
+            const status = await call('get /jobs/:id', { root, params: { id: secondId } });
+            if (status.body.state === 'sent') break;
+            await wait(5);
+        }
+        assert.equal((await call('get /jobs/:id', { root, params: { id: secondId } })).body.state, 'sent');
+        assert.equal((await call('post /jobs', { root, body: { id: firstId, delivery: request } })).code, 202);
+        assert.deepEqual(uploads, [request.title, '续篇']);
+    } finally {
+        unblock();
+        await stopQueue?.();
     }
-    assert.equal((await call('get /jobs/:id', { root, params: { id: secondId } })).body.state, 'sent');
-    assert.equal((await call('post /jobs', { root, body: { id: firstId, delivery: request } })).code, 202);
-    assert.deepEqual(uploads, [request.title, '续篇']);
 });

@@ -4,6 +4,6 @@
   "js": "client/index.js",
   "css": "client/style.css",
   "author": "Codex",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "auto_update": false
 }

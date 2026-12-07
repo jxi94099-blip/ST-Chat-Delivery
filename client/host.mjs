@@ -40,6 +40,23 @@ export async function hostJson(path, body, fetcher = fetch) {
     return data;
 }
 
+export async function checkVpsConnection(request = hostJson) {
+    let health;
+    try {
+        health = await request(`${pluginPath}/health`);
+    } catch (error) {
+        if (error.status === 404) {
+            throw new Error('当前酒馆未加载「聊天记录投递」VPS 服务端（404）。请在「服务端插件」安装或更新 ST-Chat-Delivery，开启 enableServerPlugins 并重启酒馆后端。', { cause: error });
+        }
+        if (error.status === 401 || error.status === 403) {
+            throw new Error(`酒馆拒绝连接 VPS 服务端（${error.status}）。请重新登录当前酒馆后重试。`, { cause: error });
+        }
+        throw error;
+    }
+    if (health?.queue !== true) throw new Error('VPS 插件缺少投递队列接口。请更新服务端插件并重启酒馆后端。');
+    return health;
+}
+
 export async function listArchives(scope, ctx = context(), request = hostJson) {
     // The helper reads the active chat. Historical lists use Luker's public method or ST's Manage Chat Files route.
     const listed = scope.kind === 'group' ? scope.files : typeof ctx?.getPastCharacterChats === 'function'

@@ -1,6 +1,6 @@
 import { anchorAt, archiveDefaults, attachmentStem, floorLabel, makeDelivery, nextFloors, renameAttachments, selectFloors } from './archive.mjs';
 import { parsePostLink, postLink, sendDiscord, validateRequest, webhookId } from './discord.mjs';
-import { archiveKey, bare, context, currentScope, hostJson, id, listArchives, loadArchive, newId, pluginPath, scopeKey } from './host.mjs';
+import { archiveKey, bare, checkVpsConnection, context, currentScope, hostJson, id, listArchives, loadArchive, newId, pluginPath, scopeKey } from './host.mjs';
 import { emptyRecord, openLedger, recordSuccess, saveRecord } from './ledger.mjs';
 
 function make(tag, label) {
@@ -491,10 +491,7 @@ function mount() {
         const webhook = refs.webhook.value.trim();
         webhookId(webhook);
         const mode = refs.mode.value;
-        if (mode === 'vps') {
-            const status = await hostJson(`${pluginPath}/health`);
-            if (!status.queue) throw new Error('VPS 插件缺少投递队列接口。请更新服务端插件。');
-        }
+        if (mode === 'vps') await checkVpsConnection();
         const state = ledger.read();
         state.config = { mode, webhook };
         ledger.write(state);
