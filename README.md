@@ -14,17 +14,29 @@ https://github.com/jxi94099-blip/ST-Chat-Delivery
 
 手动安装可以从 [发布页](https://github.com/jxi94099-blip/ST-Chat-Delivery/releases/latest) 下载 `chat-delivery` ZIP，把包内的 `chat-delivery` 文件夹放进第三方扩展目录。SillyTavern 的全局目录为 `public/scripts/extensions/third-party/`。
 
-### VPS 转发
+### VPS 服务端 · Luker 用链接安装
 
-在酒馆根目录运行以下命令，也可以把发布包内的 `chat-delivery` 文件夹直接复制到 `plugins/`。
+1. 用管理员账号打开「账户 → 管理员面板（用户管理） → 服务端插件」。
+2. 在「Git 仓库地址」粘贴下面的链接，点「安装」。前端和 VPS 服务端使用同一个链接，分别从各自的安装入口安装。
 
-```sh
-git clone https://github.com/jxi94099-blip/ST-Chat-Delivery.git plugins/chat-delivery
+```text
+https://github.com/jxi94099-blip/ST-Chat-Delivery
 ```
 
-确认 `config.yaml` 中的 `enableServerPlugins: true`，重启酒馆，再在投递面板选「VPS 转发」。插件 ID 为 `chat-delivery`，可以从浏览器网络面板核对 `/api/plugins/chat-delivery/health` 是否返回 `queue: true` 和版本号。
+3. 确认 `config.yaml` 中已设置 `enableServerPlugins: true`，然后重启 Luker 后端。Docker 部署时重启对应容器。
+4. 刷新酒馆，在「聊天记录投递 → Discord 连接」选「VPS 转发」并保存。已通过 Git 安装的用户，可以在「服务端插件」列表点原条目的「更新」，然后重启后端。
 
-通过 Git 安装的 VPS 插件可在酒馆根目录运行 `git -C plugins/chat-delivery pull --ff-only` 更新。使用 ZIP 更新时保留 `plugins/chat-delivery/server/data/`。更新后重启酒馆。
+可在已登录的酒馆打开 `/api/plugins/chat-delivery/health`，用返回的版本号和 `queue: true` 核对服务端是否加载成功。
+
+### VPS 服务端 · 原版 SillyTavern
+
+在酒馆根目录通过官方插件管理器安装，然后按上面的步骤启用服务端插件并重启。
+
+```sh
+node plugins.js install https://github.com/jxi94099-blip/ST-Chat-Delivery.git
+```
+
+手动安装也可以将发布包内的 `chat-delivery` 文件夹放进 `plugins/`。如果已有 ZIP 安装的旧目录并准备改用 Git 安装，请先备份其中的 `server/data/`，将旧目录移出插件目录，再把队列数据复制到 Git 安装的新目录。然后重启后端。
 
 ## 手动和批量投递
 
