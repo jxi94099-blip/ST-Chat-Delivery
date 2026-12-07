@@ -1,12 +1,23 @@
-import { anchorAt, archiveDefaults, attachmentStem, floorLabel, makeDelivery, nextFloors, renameAttachments, selectFloors } from './archive.mjs';
-import { parsePostLink, postLink, sendDiscord, validateRequest, webhookId } from './discord.mjs';
-import { archiveKey, bare, checkVpsConnection, context, currentScope, hostJson, id, listArchives, loadArchive, newId, pluginPath, scopeKey } from './host.mjs';
-import { emptyRecord, openLedger, recordSuccess, saveRecord } from './ledger.mjs';
+import { anchorAt, archiveDefaults, attachmentStem, floorLabel, makeDelivery, newFloorRanges, nextFloors, renameAttachments, selectFloors } from './archive.mjs';
+import { isDiscordId, parsePostLink, postLink, sendDiscord, validateRequest, webhookId } from './discord.mjs';
+import { archiveKey, bare, checkVpsConnection, context, currentScope, hostJson, id, listArchives, loadArchive, newId, pluginPath, requireVpsHttps, scopeKey } from './host.mjs';
+import { emptyRecord, openLedger, recordFailure, recordSuccess, saveRecord, shouldRetryVpsReceipt } from './ledger.mjs';
 
 function make(tag, label) {
     const node = document.createElement(tag);
     if (label) node.textContent = label;
     return node;
+}
+
+function formatControls(prefix = '') {
+    return `<label>发送内容<select data-cd="${prefix}role"><option value="all">User 和角色</option><option value="user">仅 User</option><option value="assistant">仅角色</option></select></label>
+    <label>正文格式<select data-cd="${prefix}format"><option value="txt">TXT</option><option value="html">HTML</option></select></label>
+    <label>隐藏标签块<input data-cd="${prefix}tags" placeholder="用逗号分隔标签名" spellcheck="false"></label>`;
+}
+
+function attachmentControls(prefix = '') {
+    return `<label class="cd-check"><input type="checkbox" data-cd="${prefix}merge-user"> 把 User 楼层并入章节</label>
+    <label class="cd-check"><input type="checkbox" data-cd="${prefix}attach"> 同时附上完整酒馆存档（JSONL）</label>`;
 }
 
 function mount() {
@@ -23,7 +34,8 @@ function mount() {
 <p data-cd="status" class="cd-status" role="status" aria-live="polite"></p>
 <details class="cd-block" data-cd="connection"><summary>Discord 连接</summary>
   <div class="cd-grid"><label>发送方式<select data-cd="mode"><option value="browser">浏览器直连</option><option value="vps">VPS 转发</option></select></label>
-  <label>论坛 Webhook<input type="password" data-cd="webhook" autocomplete="off" spellcheck="false" placeholder="https://discord.com/api/webhooks/…"></label></div>
+  <label>论坛 Webhook<input type="password" data-cd="webhook" autocomplete="off" spellcheck="false" placeholder="https://discord.com/api/webhooks/…"></label>
+  <label>论坛标签 ID（可选）<input data-cd="tag-id" inputmode="numeric" maxlength="20" placeholder="用于首次建帖"></label></div>
   <p class="cd-note">每份存档首次投递时在这个论坛建帖。</p><button type="button" data-cd="save-connection">保存连接</button>
 </details>
 <section class="cd-block"><div class="cd-line"><h3 data-cd="scope">存档</h3><button type="button" data-cd="refresh">刷新</button><button type="button" data-cd="all">全选</button></div>
@@ -32,25 +44,24 @@ function mount() {
 <fieldset class="cd-block" data-cd="options"><legend>本次投递</legend>
   <div class="cd-grid">
     <label>楼层<input data-cd="floors" placeholder="全部，或 1,3,10-20" aria-describedby="${id}-floor-note"></label>
-    <label>发送内容<select data-cd="role"><option value="all">User 和角色</option><option value="user">仅 User</option><option value="assistant">仅角色</option></select></label>
-    <label>正文格式<select data-cd="format"><option value="txt">TXT</option><option value="html">HTML</option></select></label>
-    <label>隐藏标签块<input data-cd="tags" placeholder="用逗号分隔标签名" spellcheck="false"></label>
+    ${formatControls()}
   </div>
   <p class="cd-note" id="${id}-floor-note">第一条消息算第 1 楼。批量投递按同样的范围逐份检查。</p>
-  <label class="cd-check"><input type="checkbox" data-cd="merge-user"> 把 User 楼层并入章节</label>
-  <label class="cd-check"><input type="checkbox" data-cd="attach"> 同时附上完整酒馆存档（JSONL）</label>
+  ${attachmentControls()}
   <button type="button" data-cd="preview">生成预览</button>
 </fieldset>
 <section class="cd-block" data-cd="draft" hidden><h3>待投递内容</h3>
   <p class="cd-note">附件文件名可留空。填写后，正文和 JSONL 使用同一名称，各自保留扩展名。</p>
   <div data-cd="draft-list"></div><button type="button" data-cd="send">投递到 Discord</button>
 </section>
-<section class="cd-block" data-cd="automatic" hidden><h3>自动续更</h3><p data-cd="auto-description"></p>
+<section class="cd-block" data-cd="automatic" aria-labelledby="${id}-automatic-title" hidden><h3 id="${id}-automatic-title">自动续更</h3><p data-cd="auto-description"></p>
   <div class="cd-grid"><label class="cd-check"><input type="checkbox" data-cd="auto"> 启用自动续更</label>
   <label>累计新增楼数<input type="number" min="1" max="1000000" step="1" value="20" data-cd="threshold"></label>
-  <label>续更文件名前缀<input data-cd="auto-name" placeholder="留空使用存档名" spellcheck="false"></label></div>
+  <label>续更文件名前缀<input data-cd="auto-name" placeholder="留空使用存档名" spellcheck="false"></label>
+  ${formatControls('auto-')}</div>
+  ${attachmentControls('auto-')}
   <button type="button" data-cd="save-auto">保存续更设置</button>
-  <p class="cd-note">保存时使用当前的正文格式和筛选设置，续更会回到同一帖。</p>
+  <p class="cd-note">以上格式和筛选只用于此存档的自动续更。</p>
 </section>`;
     document.body.append(dialog);
     const refs = Object.fromEntries([...dialog.querySelectorAll('[data-cd]')].map(node => [node.dataset.cd, node]));
@@ -61,6 +72,7 @@ function mount() {
     let draft = [];
     let working = false;
     let refreshAfterWork = false;
+    let vpsCheckedUntil = 0;
 
     function clearDraft() {
         draft = [];
@@ -90,17 +102,18 @@ function mount() {
         }
     }
 
-    function options() {
-        return { format: refs.format.value, role: refs.role.value, tags: refs.tags.value.trim(), attach: refs.attach.checked, mergeUser: refs['merge-user'].checked };
+    function options(prefix = '') {
+        return { format: refs[`${prefix}format`].value, role: refs[`${prefix}role`].value,
+            tags: refs[`${prefix}tags`].value.trim(), attach: refs[`${prefix}attach`].checked, mergeUser: refs[`${prefix}merge-user`].checked };
     }
 
-    function fillOptions(value) {
+    function fillOptions(value, prefix = '') {
         const config = { ...archiveDefaults, ...value };
-        refs.format.value = config.format;
-        refs.role.value = config.role;
-        refs.tags.value = config.tags;
-        refs.attach.checked = config.attach;
-        refs['merge-user'].checked = config.mergeUser;
+        refs[`${prefix}format`].value = config.format;
+        refs[`${prefix}role`].value = config.role;
+        refs[`${prefix}tags`].value = config.tags;
+        refs[`${prefix}attach`].checked = config.attach;
+        refs[`${prefix}merge-user`].checked = config.mergeUser;
     }
 
     function availableRecord(state, key) {
@@ -176,7 +189,7 @@ function mount() {
                     check.addEventListener('click', () => void task(() => review(key)));
                     info.append(check);
                 }
-            } else if (record.failure) info.append(make('span', record.failure));
+            } else if (record.failure) info.append(make('span', `${record.failure}${record.auto && record.retryAt ? ` 下次检查 ${new Date(record.retryAt).toLocaleTimeString()}。` : ''}`));
             else if (record.receipt) info.append(make('span', `已发 ${floorLabel(record.coverage)} 楼${record.auto ? ` · 每 ${record.auto.threshold} 楼续更` : ''}`));
             else info.append(make('span', '未投递'));
             const link = receiptLink(record.receipt);
@@ -189,15 +202,22 @@ function mount() {
 
     function drawAuto() {
         const file = [...selected][0];
-        const record = scope && file && selected.size === 1 ? availableRecord(ledger.read(), archiveKey(scope, file)) : null;
+        const key = scope && file && selected.size === 1 ? archiveKey(scope, file) : '';
+        const record = key ? availableRecord(ledger.read(), key) : null;
         refs.automatic.hidden = !record?.receipt;
-        if (!record?.receipt || refs.automatic.dataset.file === file && refs.automatic.dataset.changed === String(record.changed)) return;
-        refs.automatic.dataset.file = file;
-        refs.automatic.dataset.changed = String(record.changed);
+        if (!record?.receipt) {
+            delete refs.automatic.dataset.key;
+            return;
+        }
+        const saved = JSON.stringify(record.auto ?? null);
+        if (refs.automatic.dataset.key === key && refs.automatic.dataset.saved === saved) return;
+        refs.automatic.dataset.key = key;
+        refs.automatic.dataset.saved = saved;
         refs['auto-description'].textContent = file;
         refs.auto.checked = Boolean(record.auto);
         refs.threshold.value = record.auto?.threshold ?? 20;
         refs['auto-name'].value = record.auto?.attachmentName ?? '';
+        fillOptions(record.auto?.options ?? options(), 'auto-');
     }
 
     async function refresh() {
@@ -222,9 +242,10 @@ function mount() {
             setStatus('当前聊天已切换，请刷新存档列表。');
             return;
         }
-        selected = previous === captured ? new Set([...selected].filter(file => files.includes(file))) : new Set(scope.current ? [scope.current] : []);
+        const currentSaved = files.includes(scope.current);
+        selected = previous === captured ? new Set([...selected].filter(file => files.includes(file))) : new Set(currentSaved ? [scope.current] : []);
         drawArchives();
-        setStatus('');
+        setStatus(scope.current && !currentSaved ? '当前聊天尚未有可导出的存档。保存聊天后再刷新列表。' : '');
     }
 
     function drawDraft() {
@@ -339,11 +360,20 @@ function mount() {
         const pending = record.pending;
         if (!pending || pending.id !== jobId) return;
         if (result.state === 'sent') saveRecord(state, key, recordSuccess(record, result.receipt));
-        else if (result.state === 'failed') saveRecord(state, key, { ...record, pending: undefined, failure: result.error });
+        else if (result.state === 'failed') saveRecord(state, key, recordFailure(record, result));
         else if (result.state === 'unknown') {
-            saveRecord(state, key, { ...record, pending: { ...pending, guildId: result.guildId, check: true, notice: result.error } });
+            saveRecord(state, key, { ...record, pending: { ...pending, guildId: result.guildId ?? pending.guildId,
+                check: true, pollUnavailable: result.pollUnavailable, notice: result.error } });
         } else return;
         ledger.write(state);
+    }
+
+    async function verifyVps(force = false) {
+        requireVpsHttps();
+        if (!force && Date.now() < vpsCheckedUntil) return;
+        const health = await checkVpsConnection();
+        if (!health.archiveDedup) throw new Error('请把聊天记录投递 VPS 服务端更新到 0.1.2，再重启酒馆后端。');
+        vpsCheckedUntil = Date.now() + 30000;
     }
 
     async function deliver(item) {
@@ -351,15 +381,16 @@ function mount() {
         const record = availableRecord(state, item.key);
         if (record.pending) throw new Error('上一笔投递待确认。');
         if (record.changed !== item.record.changed) throw new Error('投递记录已变化，请重新加载后再试。');
-        const { mode, webhook } = state.config;
+        const { mode, webhook, tagId } = state.config;
         const hook = webhookId(webhook);
         if (record.receipt && record.receipt.webhookId !== hook) throw new Error('请切回绑定此帖子的论坛 Webhook。');
         const draft = item.delivery;
         const request = {
-            webhook, threadId: record.receipt?.threadId, guildId: record.receipt?.guildId,
+            webhook, tagId: tagId || undefined, threadId: record.receipt?.threadId, guildId: record.receipt?.guildId,
             title: item.file, summary: `${draft.label} 楼 · ${draft.chapters} 章${draft.files.length > 1 ? ' · 附完整酒馆存档' : ''}`, files: draft.files,
         };
         validateRequest(request);
+        if (mode === 'vps') await verifyVps();
         const pending = {
             id: newId(), mode, hook, signature: draft.signature, ranges: draft.ranges, anchor: draft.anchor,
             since: Date.now(), reset: item.reset,
@@ -368,8 +399,21 @@ function mount() {
         ledger.write(state);
         if (mode === 'vps') {
             try {
-                await hostJson(`${pluginPath}/jobs`, { id: pending.id, delivery: request });
+                const accepted = await hostJson(`${pluginPath}/jobs`, { id: pending.id, archiveId: item.key, delivery: request });
+                if (!/^[a-f0-9]{32}$/.test(accepted.id ?? '')) return 'pending';
+                if (accepted.id !== pending.id) {
+                    const latest = ledger.read();
+                    const queued = availableRecord(latest, item.key);
+                    if (queued.pending?.id === pending.id) {
+                        saveRecord(latest, item.key, { ...queued, pending: { ...queued.pending, id: accepted.id } });
+                        ledger.write(latest);
+                    }
+                }
             } catch (error) {
+                if (['archive-busy', 'archive-review', 'archive-target'].includes(error.code)) {
+                    applyResult(item.key, pending.id, { state: 'failed', retryable: error.code === 'archive-busy', error: error.message });
+                    return 'failed';
+                }
                 if (error.status >= 400 && error.status < 500 && error.status !== 408 && error.status !== 409) {
                     applyResult(item.key, pending.id, { state: 'failed', error: error.status === 404 ? '酒馆没有加载聊天记录投递 VPS 插件。' : error.message });
                     return 'failed';
@@ -410,17 +454,29 @@ function mount() {
         const state = ledger.read();
         const results = [];
         for (const [key, { pending }] of Object.entries(state.records)) {
-            if (!pending || pending.check) continue;
+            if (!pending || (pending.check && !pending.pollUnavailable)) continue;
             if (pending.mode === 'vps') {
                 try {
                     const result = await hostJson(`${pluginPath}/jobs/${pending.id}`);
-                    if (!['queued', 'sending'].includes(result.state)) {
+                    if (!['sent', 'failed', 'unknown', 'queued', 'sending'].includes(result.state) ||
+                        (result.state === 'sent' && !receiptLink(result.receipt))) {
+                        throw new Error('VPS 返回的投递回执无效。');
+                    }
+                    if (['sent', 'failed', 'unknown'].includes(result.state)) {
                         applyResult(key, pending.id, result);
                         results.push(result.state);
+                    } else if (pending.pollUnavailable && ['queued', 'sending'].includes(result.state)) {
+                        const latest = ledger.read();
+                        const record = availableRecord(latest, key);
+                        if (record.pending?.id === pending.id) {
+                            saveRecord(latest, key, { ...record, pending: { ...record.pending, check: false, pollUnavailable: false, notice: undefined } });
+                            ledger.write(latest);
+                            if (dialog.open) drawArchives();
+                        }
                     }
                 } catch (error) {
-                    if (error.status === 404 && error.message === 'VPS 没有这项任务。' && Date.now() - pending.since > 30000) {
-                        applyResult(key, pending.id, { state: 'unknown', error: 'VPS 找不到该任务。请去 Discord 核对。' });
+                    if (!pending.pollUnavailable && !shouldRetryVpsReceipt(pending, error)) {
+                        applyResult(key, pending.id, { state: 'unknown', pollUnavailable: true, error: '暂时查不到 VPS 回执。请先去 Discord 核对。' });
                         results.push('unknown');
                     }
                 }
@@ -462,14 +518,28 @@ function mount() {
         for (const button of [close, missed, found]) button.type = 'button';
         close.addEventListener('click', () => panel.close());
         function resolve(sent) {
-            void task(() => {
+            void task(async () => {
                 try {
                     const receipt = !sent ? null : record.receipt ?? { ...parsePostLink(input.value), webhookId: pending.hook };
                     if (receipt && pending.guildId && receipt.guildId !== pending.guildId) throw new Error('链接属于另一个 Discord 服务器。');
-                    applyResult(key, pending.id, receipt ? { state: 'sent', receipt } : { state: 'failed', error: '已确认未发送，可以重新投递。' });
+                    let result = receipt ? { state: 'sent', receipt } : { state: 'failed', error: '已确认未发送，可以重新投递。' };
+                    if (pending.mode === 'vps') {
+                        try {
+                            const confirmed = await hostJson(`${pluginPath}/jobs/${pending.id}/review`, { sent, receipt });
+                            if (confirmed.state !== 'failed' && !(confirmed.state === 'sent' && receiptLink(confirmed.receipt))) {
+                                throw Object.assign(new Error('VPS 未返回有效的核对结果。'), { status: 200 });
+                            }
+                            result = confirmed;
+                        } catch (error) {
+                            const missing = error.code === 'job-not-found';
+                            const unavailable = pending.pollUnavailable && (!error.status || error.status === 200 || error.status === 404 || error.status >= 500);
+                            if (!missing && !unavailable) throw error;
+                        }
+                    }
+                    applyResult(key, pending.id, result);
                     panel.close();
                     drawArchives();
-                    setStatus(receipt ? '投递进度已更新。' : '已解除待核对。');
+                    setStatus(result.state === 'sent' ? '投递进度已更新。' : '已解除待核对。');
                 } catch (error) {
                     status.textContent = error.message;
                 }
@@ -491,9 +561,11 @@ function mount() {
         const webhook = refs.webhook.value.trim();
         webhookId(webhook);
         const mode = refs.mode.value;
-        if (mode === 'vps') await checkVpsConnection();
+        const tagId = refs['tag-id'].value.trim();
+        if (tagId && !isDiscordId(tagId)) throw new Error('请输入 Discord 论坛标签的数字 ID。');
+        if (mode === 'vps') await verifyVps(true);
         const state = ledger.read();
-        state.config = { mode, webhook };
+        state.config = { mode, webhook, tagId };
         ledger.write(state);
         setStatus(mode === 'vps' ? 'VPS 连接已保存。' : '浏览器直连设置已保存。');
     }
@@ -507,11 +579,11 @@ function mount() {
         if (!record.receipt) throw new Error('请先手动投递一次。');
         const threshold = Number(refs.threshold.value);
         if (refs.auto.checked && (!Number.isInteger(threshold) || threshold < 1 || threshold > 1000000)) throw new Error('请填写 1 至 1000000 之间的楼数。');
-        const config = options();
+        const config = options('auto-');
         const attachmentName = refs['auto-name'].value.trim();
         if (refs.auto.checked) attachmentStem(attachmentName);
         const auto = refs.auto.checked ? { threshold, options: config, attachmentName } : undefined;
-        saveRecord(state, key, { ...record, auto, failure: undefined });
+        saveRecord(state, key, { ...record, auto, failure: undefined, retryAt: undefined, retryCount: undefined });
         ledger.write(state);
         drawArchives();
         setStatus(auto ? `已开启自动续更，累计新增 ${threshold} 楼后投递。` : '已关闭此存档的自动续更。');
@@ -519,18 +591,28 @@ function mount() {
 
     let generating = false;
     let autoTimer;
+
+    function isGenerating() {
+        // The host can exit a slash command without emitting GENERATION_ENDED. Its stop control reflects the actual UI state.
+        const stop = document.getElementById('mes_stop');
+        return stop ? document.body.dataset.generating === 'true' || stop.getClientRects().length > 0 : generating;
+    }
+
     async function autoTick() {
         await checkPending();
-        if (generating) return;
+        if (isGenerating()) return;
         const active = currentScope();
         if (!active?.current) return;
         const key = scopeKey(active);
         const state = ledger.read();
         const record = availableRecord(state, key);
-        if (!record.auto || !record.receipt || record.pending || record.failure || !state.config.webhook) return;
+        if (!record.auto || !record.receipt || record.pending || !state.config.webhook) return;
+        if (record.failure && (!record.retryAt || Date.now() < record.retryAt)) return;
+        const count = context()?.chat?.length;
+        if (Number.isSafeInteger(count) && count >= (record.anchor?.floor ?? 0) && !newFloorRanges(count, record).length) return;
         try {
             const archive = await loadArchive(active, active.current);
-            if (generating || scopeKey(currentScope()) !== key) return;
+            if (isGenerating() || scopeKey(currentScope()) !== key) return;
             const ranges = nextFloors(archive, record);
             if (!ranges.length) return;
             const generated = makeDelivery(active.current, archive, ranges, record.auto.options);
@@ -565,6 +647,7 @@ function mount() {
         const { config } = ledger.read();
         refs.mode.value = config.mode;
         refs.webhook.value = config.webhook;
+        refs['tag-id'].value = config.tagId ?? '';
         refs.connection.open = !config.webhook;
         dialog.showModal();
         void task(refresh);
@@ -598,7 +681,9 @@ function mount() {
         if (navigator.locks) void navigator.locks.request(ledger.key, rename).catch(() => {});
         else rename();
     });
-    listen('GENERATION_STARTED', () => { generating = true; });
+    listen(events.GENERATION_AFTER_COMMANDS ? 'GENERATION_AFTER_COMMANDS' : 'GENERATION_STARTED', (_type, _options, dryRun) => {
+        if (!dryRun) generating = true;
+    });
     for (const name of ['GENERATION_ENDED', 'GENERATION_STOPPED', 'GROUP_WRAPPER_FINISHED']) listen(name, () => { generating = false; schedule(); });
     for (const name of ['MESSAGE_SENT', 'MESSAGE_RECEIVED', 'MESSAGE_UPDATED']) listen(name, schedule);
     setInterval(() => void task(autoTick, false), 12000);

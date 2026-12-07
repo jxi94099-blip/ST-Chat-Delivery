@@ -27,6 +27,7 @@ export function validateRequest(data) {
     webhookId(data.webhook);
     if (data.threadId != null && !isDiscordId(data.threadId)) throw new Error('Discord 帖子 ID 无效。');
     if (data.guildId != null && !isDiscordId(data.guildId)) throw new Error('Discord 服务器 ID 无效。');
+    if (data.tagId != null && !isDiscordId(data.tagId)) throw new Error('Discord 论坛标签 ID 无效。');
     if (typeof data.title !== 'string' || !data.title.trim() || typeof data.summary !== 'string') throw new Error('投递标题或说明无效。');
     if (!Array.isArray(data.files) || data.files.length < 1 || data.files.length > 2) throw new Error('投递需要一份正文，可选一份 JSONL。');
     let size = 0;
@@ -49,17 +50,21 @@ export async function sendDiscord(data, { fetcher = fetch, sleep = ms => new Pro
     if (!guildId) {
         try {
             const response = await fetcher(endpoint, { ...fetchOptions, signal: AbortSignal.timeout(15000) });
-            if (!response.ok) return { state: 'failed', error: `无法读取 Discord Webhook（HTTP ${response.status}）。` };
+            if (!response.ok) return { state: 'failed', retryable: response.status >= 500 || [408, 429].includes(response.status),
+                error: `无法读取 Discord Webhook（HTTP ${response.status}）。` };
             guildId = (await response.json()).guild_id;
         } catch {
-            return { state: 'failed', error: '无法连接 Discord 来验证 Webhook。' };
+            return { state: 'failed', retryable: true, error: '无法连接 Discord 来验证 Webhook。' };
         }
         if (!isDiscordId(guildId)) return { state: 'failed', error: '此 Webhook 未关联 Discord 服务器。' };
     }
     const query = new URLSearchParams({ wait: 'true' });
     if (data.threadId) query.set('thread_id', data.threadId);
     const payload = { content: data.summary.slice(0, 1800), allowed_mentions: { parse: [] } };
-    if (!data.threadId) payload.thread_name = data.title.trim().replace(/[\r\n]+/g, ' ').slice(0, 100);
+    if (!data.threadId) {
+        payload.thread_name = data.title.trim().replace(/[\r\n]+/g, ' ').slice(0, 100);
+        if (data.tagId) payload.applied_tags = [data.tagId];
+    }
     const form = new FormData();
     form.append('payload_json', JSON.stringify(payload));
     for (const [index, file] of data.files.entries()) {
@@ -78,10 +83,15 @@ export async function sendDiscord(data, { fetcher = fetch, sleep = ms => new Pro
                     await sleep(Math.ceil(retryAfter * 1000));
                     continue;
                 }
-                return { state: 'failed', error: 'Discord 暂时限流，请稍后再试。' };
+                return { state: 'failed', retryable: true, retryAfterMs: Number.isFinite(retryAfter) ? retryAfter * 1000 : undefined,
+                    error: 'Discord 暂时限流，请稍后再试。' };
             }
             if (response.status >= 500 || response.status === 408) return pending;
-            if (!response.ok) return { state: 'failed', error: `Discord 拒绝上传（HTTP ${response.status}）。请检查 Webhook、论坛发帖权限和附件大小。` };
+            if (!response.ok) {
+                const code = (await response.json().catch(() => null))?.code;
+                if (code === 40067) return { state: 'failed', error: '此 Discord 论坛要求标签。请在「Discord 连接」填写论坛标签 ID。' };
+                return { state: 'failed', error: `Discord 拒绝上传（HTTP ${response.status}）。请检查 Webhook、论坛发帖权限和附件大小。` };
+            }
             const message = await response.json();
             if (!isDiscordId(message.id) || !isDiscordId(message.channel_id) || (data.threadId && data.threadId !== message.channel_id)) return pending;
             return { state: 'sent', receipt: { guildId, threadId: message.channel_id, messageId: message.id, webhookId: hookId } };

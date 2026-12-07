@@ -43,6 +43,19 @@ export function saveRecord(state, key, record) {
     state.records[key] = { ...record, changed: Math.max(Date.now(), (state.records[key]?.changed ?? 0) + 1) };
 }
 
+export function recordFailure(record, result, now = Date.now()) {
+    const retryCount = result.retryable ? (record.retryCount ?? 0) + 1 : 0;
+    const backoff = Math.min(900000, 30000 * 2 ** Math.min(5, retryCount - 1));
+    const discordWait = Math.min(86400000, Math.max(0, Number(result.retryAfterMs) || 0));
+    return { ...record, pending: undefined, failure: result.error, retryCount,
+        retryAt: retryCount ? now + Math.max(backoff, discordWait) : undefined };
+}
+
+export function shouldRetryVpsReceipt(pending, error, now = Date.now()) {
+    const missing = error.status === 404 && (error.code === 'job-not-found' || error.message === 'VPS 没有这项任务。');
+    return now - pending.since < (missing ? 30000 : 120000);
+}
+
 export function recordSuccess(record, receipt) {
     const pending = record.pending;
     const priorCoverage = pending.reset ? [] : record.coverage;
@@ -51,6 +64,6 @@ export function recordSuccess(record, receipt) {
         ...record, receipt, coverage: mergeRanges([...priorCoverage, ...pending.ranges]),
         anchor: preserveAnchor ? record.anchor : pending.anchor,
         signatures: [...new Set([...record.signatures, pending.signature])].slice(-60),
-        pending: undefined, failure: undefined,
+        pending: undefined, failure: undefined, retryAt: undefined, retryCount: undefined,
     };
 }

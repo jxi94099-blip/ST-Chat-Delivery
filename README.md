@@ -1,4 +1,4 @@
-# 聊天记录投递 0.1.3
+# 聊天记录投递 0.1.4
 
 从酒馆魔法棒打开「聊天记录投递」。单聊显示当前角色的存档，群聊显示当前群的存档。每份存档首次手动投递时在 Discord 论坛建帖，后续投递回复原帖。
 
@@ -10,7 +10,7 @@
 https://github.com/jxi94099-blip/ST-Chat-Delivery
 ```
 
-刷新酒馆，从魔法棒打开「聊天记录投递」，在「Discord 连接」里粘贴目标论坛频道的 Webhook。选择发送方式后保存。
+刷新酒馆，从魔法棒打开「聊天记录投递」，在「Discord 连接」里粘贴目标论坛频道的 Webhook。论坛要求建帖时选标签的，在「论坛标签 ID」填写目标论坛的数字标签 ID。选择发送方式后保存。
 
 手动安装可以从 [发布页](https://github.com/jxi94099-blip/ST-Chat-Delivery/releases/latest) 下载 `chat-delivery` ZIP，把包内的 `chat-delivery` 文件夹放进第三方扩展目录。SillyTavern 的全局目录为 `public/scripts/extensions/third-party/`。
 
@@ -24,11 +24,11 @@ https://github.com/jxi94099-blip/ST-Chat-Delivery
 ```
 
 3. 确认 `config.yaml` 中已设置 `enableServerPlugins: true`，然后重启 Luker 后端。Docker 部署时重启对应容器。
-4. 刷新酒馆，在「聊天记录投递 → Discord 连接」选「VPS 转发」并保存。已通过 Git 安装的用户，可以在「服务端插件」列表点原条目的「更新」，然后重启后端。
+4. 通过 HTTPS 打开远程酒馆，在「聊天记录投递 → Discord 连接」选「VPS 转发」并保存。本机回环地址也可用 HTTP。已通过 Git 安装的用户，在「扩展」和「服务端插件」分别更新，再重启后端并刷新页面。
 
-可在已登录的酒馆打开 `/api/plugins/chat-delivery/health`。正常加载后会返回 `{"version":"0.1.1","queue":true}`。
+可在已登录的酒馆打开 `/api/plugins/chat-delivery/health`。正常加载后会返回 `{"version":"0.1.2","queue":true,"archiveDedup":true}`。
 
-如果保存 VPS 连接时出现 404，请在「服务端插件」中把 `ST-Chat-Delivery` 更新到服务端 0.1.1，再重启 Luker 后端。此版本修复了 Luker 2.10 的服务端初始化兼容问题。若重启后健康检查仍是 404，核对运行中的后端配置是否开启 `enableServerPlugins`，并查看启动日志中 `chat-delivery` 的加载记录。
+如果保存 VPS 连接时出现 404，请在「服务端插件」中把 `ST-Chat-Delivery` 更新到服务端 0.1.2，再重启 Luker 后端。若重启后健康检查仍是 404，核对运行中的后端配置是否开启 `enableServerPlugins`，并查看启动日志中 `chat-delivery` 的加载记录。
 
 ### VPS 服务端 · 原版 SillyTavern
 
@@ -51,9 +51,10 @@ node plugins.js install https://github.com/jxi94099-blip/ST-Chat-Delivery.git
 
 ## 自动续更和回执
 
-- 首次手动发送成功后，勾选一份已投递的存档，保存它的续更阈值。扩展会保存当时的正文格式、筛选以及 JSONL 附件选项。也可以填写「续更文件名前缀」，例如 `海岛日记`，续更时会生成 `海岛日记_21–40.html`。
+- 首次手动发送成功后，勾选一份已投递的存档，在「自动续更」中保存阈值、正文格式、筛选和 JSONL 附件选项。每份存档独立保存。也可以填写「续更文件名前缀」，例如 `海岛日记`，续更时会生成 `海岛日记_21–40.html`。
 - 自动续更在酒馆打开该存档时核对已保存的新增楼层。已确认发送的区间会跳过，先前手动跳过的中间楼层仍可补上。VPS 已经接收的任务可以在关闭酒馆页面后继续，由下次打开的酒馆页面取回执。
-- 如果回执丢失，请先打开 Discord 论坛核对，再选择「确认已发送」或「确认未发送」。确认已建帖时可以粘贴帖子链接。如果存档删除楼层、改稿导致位置变化，请预览并手动发送需要重新记录的范围。
+- 如果回执丢失，请先打开 Discord 论坛核对，再选择「确认已发送」或「确认未发送」。确认已建帖时可以粘贴帖子链接。已明确未发送的临时限流或连接失败会延迟重试。如果存档删除楼层、改稿导致位置变化，请预览并手动发送需要重新记录的范围。
+- 同一酒馆账号通过同一个 VPS 从多台设备提交同一存档时，VPS 会合并相同任务，并把后续投递发回已绑定的帖子。
 - Webhook 和发送方式保存在当前浏览器，已确认的投递记录和续更规则通过酒馆账号设置保存。VPS 任务以当前酒馆账号隔离，进入发送后清除队列文件中的正文和 Webhook，仅保存任务状态及回执。
 
 ## 本地检查

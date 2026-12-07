@@ -4,10 +4,10 @@ import { copyFile, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node
 import { dirname, join, resolve } from 'node:path';
 import { setTimeout as wait } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { anchorAt, archiveDefaults, makeDelivery, nextFloors, readArchive, renameAttachments, selectFloors } from '../client/archive.mjs';
+import { anchorAt, archiveDefaults, makeDelivery, newFloorRanges, nextFloors, readArchive, renameAttachments, selectFloors } from '../client/archive.mjs';
 import { sendDiscord, validateRequest } from '../client/discord.mjs';
-import { archiveKey, checkVpsConnection, currentScope, listArchives, loadArchive } from '../client/host.mjs';
-import { emptyRecord, recordSuccess } from '../client/ledger.mjs';
+import { archiveKey, checkVpsConnection, currentScope, listArchives, loadArchive, requireVpsHttps } from '../client/host.mjs';
+import { emptyRecord, recordFailure, recordSuccess, shouldRetryVpsReceipt } from '../client/ledger.mjs';
 import { createQueue } from '../server/index.mjs';
 
 const user = mes => ({ is_user: true, mes });
@@ -50,6 +50,8 @@ test('续更 uses confirmed floors, fills gaps and detects a shifted anchor', ()
     const original = { ...emptyRecord(), auto: { threshold: 4 }, pending };
     const sent = recordSuccess(original, { guildId, threadId, messageId });
     assert.deepEqual(nextFloors(archive, sent), [[4, 5], [7, 8]]);
+    assert.deepEqual(newFloorRanges(6, sent), []);
+    assert.deepEqual(newFloorRanges(8, sent), [[4, 5], [7, 8]]);
     assert.deepEqual(nextFloors(archive, { ...sent, auto: { threshold: 5 } }), []);
     const changed = readArchive(source(...Array.from({ length: 8 }, (_, i) => role(`楼层已变化 ${i}`))));
     assert.throws(() => nextFloors(changed, sent), /已发楼层/);
@@ -96,6 +98,13 @@ test('酒馆 adapter keeps archive scope and uses current helper without changin
         assert.equal(body.avatar_url, '海岛.png');
         return [{ file_id: '旧档' }, { file_name: '现场.jsonl' }];
     }), ['现场', '旧档']);
+    assert.deepEqual(await listArchives(solo, {}, async () => [{ file_id: '旧档' }]), ['旧档']);
+    assert.deepEqual(await listArchives(group, { ...ctx, chat: [] }, async (path, body) => {
+        assert.equal(path, '/api/chats/group/get');
+        assert.deepEqual(body, { id: '现场' });
+        return [];
+    }), ['历史']);
+    await assert.rejects(() => loadArchive(group, '现场', { ctx, fetcher: async () => new Response(null, { status: 404 }) }), /请先保存/);
 });
 
 test('Luker NDJSON export can be previewed and reattached without rewriting the file', async () => {
@@ -129,19 +138,50 @@ test('Discord uses forum creation first and returns both attachments to the same
         calls.push({ url: new URL(url), options });
         return Response.json(options.method === 'POST' ? { id: messageId, channel_id: threadId } : { guild_id: guildId });
     };
-    const first = await sendDiscord(request, { fetcher });
+    const tagId = '100000000000000005';
+    const first = await sendDiscord({ ...request, tagId }, { fetcher });
     assert.deepEqual(first, { state: 'sent', receipt: { guildId, threadId, messageId, webhookId: hookId } });
     const upload = calls[1];
-    const { thread_name, allowed_mentions } = JSON.parse(upload.options.body.get('payload_json'));
+    const { thread_name, allowed_mentions, applied_tags } = JSON.parse(upload.options.body.get('payload_json'));
     assert.equal(thread_name, request.title);
     assert.deepEqual(allowed_mentions.parse, []);
+    assert.deepEqual(applied_tags, [tagId]);
     assert.equal(upload.url.searchParams.get('wait'), 'true');
     assert.equal(upload.options.body.get('files[0]').name, request.files[0].name);
     assert.equal(await upload.options.body.get('files[1]').text(), request.files[1].text);
-    await sendDiscord({ ...request, guildId, threadId }, { fetcher });
+    await sendDiscord({ ...request, guildId, threadId, tagId }, { fetcher });
     assert.equal(calls[2].url.searchParams.get('thread_id'), threadId);
     assert.equal(JSON.parse(calls[2].options.body.get('payload_json')).thread_name, undefined);
+    assert.equal(JSON.parse(calls[2].options.body.get('payload_json')).applied_tags, undefined);
     assert.throws(() => validateRequest({ ...request, webhook: webhook.replace('discord.com', 'example.test') }), /Webhook/);
+});
+
+test('temporary Discord failures back off only when Discord could not have accepted the upload', async () => {
+    const unavailable = await sendDiscord(request, { fetcher: async () => new Response(null, { status: 503 }) });
+    const first = recordFailure(emptyRecord(), unavailable, 100000);
+    assert.equal(first.retryAt, 130000);
+    const rateLimited = await sendDiscord({ ...request, guildId, threadId }, {
+        fetcher: async () => Response.json({ retry_after: 90 }, { status: 429 }),
+    });
+    assert.equal(recordFailure(first, rateLimited, 130000).retryAt, 220000);
+    const tagRequired = await sendDiscord({ ...request, guildId }, {
+        fetcher: async () => Response.json({ code: 40067 }, { status: 400 }),
+    });
+    assert.match(tagRequired.error, /论坛标签 ID/);
+    assert.equal(recordFailure(first, tagRequired).retryAt, undefined);
+});
+
+test('remote VPS pages require HTTPS and unavailable receipts reach manual review', () => {
+    requireVpsHttps(new URL('https://tavern.example/'));
+    for (const hostname of ['localhost', '127.0.0.1', '[::1]']) requireVpsHttps(new URL(`http://${hostname}:8000/`));
+    assert.throws(() => requireVpsHttps(new URL('http://tavern.example/')), /HTTPS/);
+    const pending = { since: 5000 };
+    assert.equal(shouldRetryVpsReceipt(pending, { status: 404, code: 'job-not-found' }, 34999), true);
+    assert.equal(shouldRetryVpsReceipt(pending, { status: 404, code: 'job-not-found' }, 35000), false);
+    for (const error of [{ status: 404 }, { status: 200 }, new Error('timeout')]) {
+        assert.equal(shouldRetryVpsReceipt(pending, error, 124999), true);
+        assert.equal(shouldRetryVpsReceipt(pending, error, 125000), false);
+    }
 });
 
 test('Discord retries explicit rate limits but never retries a potentially accepted upload', async () => {
@@ -197,9 +237,91 @@ test('installed plugin registers its health route when Luker passes a host stora
     try {
         const response = await call('get /health', { root: 'alice' });
         assert.equal(response.code, 200);
-        assert.deepEqual(response.body, { version, queue: true });
+        assert.deepEqual(response.body, { version, queue: true, archiveDedup: true });
     } finally {
         await plugin.exit();
+    }
+});
+
+test('VPS shares a receipt for the same archive and reuses its thread after a restart', async t => {
+    const storage = await temporaryPluginDirectory(t);
+    const { router, call } = fakeRouter();
+    const root = 'alice';
+    const ids = ['a', 'b', 'c', 'd', 'e'].map(char => char.repeat(32));
+    const archiveId = '["solo","avatar.png","读档"]';
+    const receipt = { guildId, threadId, messageId, webhookId: hookId };
+    const uploads = [];
+    let releaseFirst;
+    const paused = new Promise(resolve => { releaseFirst = resolve; });
+    const config = { storage, deliver: async delivery => {
+        uploads.push(delivery.threadId);
+        await paused;
+        return { state: 'sent', receipt };
+    } };
+    const post = (id, delivery = request) => call('post /jobs', { root, body: { id, delivery, archiveId } });
+    const get = id => call('get /jobs/:id', { root, params: { id } });
+    let stop = await createQueue(router, config);
+    try {
+        const [first, contender] = await Promise.all([post(ids[0]), post(ids[1])]);
+        const second = contender.code === 409 ? await post(ids[1]) : contender;
+        assert.equal(first.code, 202);
+        assert.equal(second.code, 202);
+        assert.equal(second.body.id, first.body.id);
+        const wrongWebhook = webhook.replace(hookId, '100000000000000009');
+        assert.equal((await post(ids[2], { ...request, webhook: wrongWebhook })).body.code, 'archive-target');
+        const next = { ...request, files: [{ name: '续篇.txt', text: '风平浪静' }] };
+        assert.equal((await post(ids[3], next)).body.code, 'archive-busy');
+        releaseFirst();
+        await stop();
+        assert.deepEqual((await get(ids[1])).body.receipt, receipt);
+        assert.deepEqual(uploads, [undefined]);
+        stop = await createQueue(router, config);
+        assert.equal((await post(ids[4])).body.id, first.body.id);
+        assert.equal((await post(ids[3], next)).body.id, ids[3]);
+        await waitForState(get, ids[3], 'sent');
+        assert.deepEqual(uploads, [undefined, threadId]);
+    } finally {
+        releaseFirst();
+        await stop();
+    }
+});
+
+async function waitForState(get, id, state) {
+    for (let attempt = 0; attempt < 80; attempt++) {
+        const response = await get(id);
+        if (response.body?.state === state) return;
+        await wait(10);
+    }
+    assert.equal((await get(id)).body?.state, state);
+}
+
+test('VPS review records one outcome for an uncertain delivery and releases its archive', async t => {
+    const storage = await temporaryPluginDirectory(t);
+    const { router, call } = fakeRouter();
+    const root = 'alice';
+    const jobId = 'f'.repeat(32);
+    const post = (id, delivery = request) => call('post /jobs', { root, body: { id, delivery, archiveId: 'archive' } });
+    const get = id => call('get /jobs/:id', { root, params: { id } });
+    const review = (body, account = root) => call('post /jobs/:id/review', { root: account, body, params: { id: jobId } });
+    const posts = [];
+    const receipt = { guildId, threadId, messageId, webhookId: hookId };
+    const stop = await createQueue(router, { storage, deliver: async delivery => {
+        posts.push(delivery.threadId);
+        return posts.length === 1 ? { state: 'unknown', guildId } : { state: 'sent', receipt };
+    } });
+    try {
+        assert.equal((await post(jobId)).code, 202);
+        await waitForState(get, jobId, 'unknown');
+        assert.equal((await review({ sent: true, receipt }, 'bob')).body.code, 'job-not-found');
+        assert.equal((await review({ sent: true, receipt: { ...receipt, guildId: '100000000000000009' } })).code, 400);
+        assert.equal((await review({ sent: true, receipt })).body.state, 'sent');
+        assert.equal((await review({ sent: false })).body.state, 'sent');
+        const nextId = 'e'.repeat(32);
+        assert.equal((await post(nextId, { ...request, files: [{ name: '续篇.txt', text: '下一章' }] })).code, 202);
+        await waitForState(get, nextId, 'sent');
+        assert.deepEqual(posts, [undefined, threadId]);
+    } finally {
+        await stop();
     }
 });
 
@@ -242,12 +364,7 @@ test('VPS persists queue jobs across shutdown, prevents replays and isolates acc
         await writeFile(join(storage, profile, `${interruptedId}.json`), '{"state":"sending"}');
         stopQueue = await createQueue(router, { storage, deliver: async item => { uploads.push(item.title); return { state: 'sent', receipt }; } });
         assert.equal((await call('get /jobs/:id', { root, params: { id: interruptedId } })).body.state, 'unknown');
-        for (let attempt = 0; attempt < 20; attempt++) {
-            const status = await call('get /jobs/:id', { root, params: { id: secondId } });
-            if (status.body.state === 'sent') break;
-            await wait(5);
-        }
-        assert.equal((await call('get /jobs/:id', { root, params: { id: secondId } })).body.state, 'sent');
+        await waitForState(id => call('get /jobs/:id', { root, params: { id } }), secondId, 'sent');
         assert.equal((await call('post /jobs', { root, body: { id: firstId, delivery: request } })).code, 202);
         assert.deepEqual(uploads, [request.title, '续篇']);
     } finally {

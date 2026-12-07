@@ -6,6 +6,13 @@ export const context = () => globalThis.SillyTavern?.getContext?.() ?? globalThi
 export const bare = file => String(file ?? '').replace(/\.jsonl$/i, '');
 export const archiveKey = (scope, file) => JSON.stringify([scope.kind, scope.owner, bare(file)]);
 
+export function requireVpsHttps(location = globalThis.location) {
+    const loopback = ['localhost', '127.0.0.1', '[::1]'].includes(location?.hostname);
+    if (location?.protocol !== 'https:' && !(location?.protocol === 'http:' && loopback)) {
+        throw new Error('VPS 转发需要通过 HTTPS 打开酒馆。请切换到酒馆的 HTTPS 地址，再保存或发送。');
+    }
+}
+
 export function newId() {
     return Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('');
 }
@@ -39,6 +46,7 @@ export async function hostJson(path, body, fetcher = fetch) {
     if (!response.ok || data === null) {
         const error = new Error(path.startsWith(pluginPath) && data?.error ? data.error : `酒馆接口响应异常（HTTP ${response.status}）。`);
         error.status = response.status;
+        error.code = data?.code;
         throw error;
     }
     return data;
@@ -47,6 +55,7 @@ export async function hostJson(path, body, fetcher = fetch) {
 async function exportChatJsonl(body, fetcher) {
     const response = await hostRequest('/api/chats/export', body, fetcher);
     const failure = message => Object.assign(new Error(message), { status: response.status });
+    if (response.status === 404) throw failure('酒馆找不到这份存档。当前聊天请先保存，或刷新列表确认存档仍在。');
     if (!response.ok) throw failure(`无法导出酒馆存档（HTTP ${response.status}）。`);
 
     const contentType = response.headers.get('Content-Type')?.split(';', 1)[0].trim().toLowerCase();
@@ -82,7 +91,13 @@ export async function listArchives(scope, ctx = context(), request = hostJson) {
         : await request('/api/characters/chats', { avatar_url: scope.owner, simple: true });
     if (!Array.isArray(listed)) throw new Error('酒馆未返回存档列表。');
     const files = listed.map(item => bare(typeof item === 'object' && item !== null ? item.file_name ?? item.file_id ?? Object.keys(item)[0] : item));
-    return [...new Set([scope.current, ...files].filter(Boolean))];
+    const saved = [...new Set(files.filter(Boolean))];
+    if (scope.kind === 'group' && saved.includes(scope.current) && ctx?.chat?.length === 0) {
+        // The group registry may include a new chat before its first save. Get returns [] for a missing or empty file.
+        const current = await request('/api/chats/group/get', { id: scope.current }).catch(error => error.status === 404 ? [] : null);
+        if (Array.isArray(current) && !current.length) return saved.filter(file => file !== scope.current);
+    }
+    return saved.includes(scope.current) ? [scope.current, ...saved.filter(file => file !== scope.current)] : saved;
 }
 
 export async function loadArchive(scope, file, { fetcher = fetch, helper = globalThis.TavernHelper, ctx = context() } = {}) {

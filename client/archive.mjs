@@ -48,12 +48,8 @@ export function selectFloors(input, total) {
     return mergeRanges(ranges);
 }
 
-export function nextFloors(archive, record) {
+export function newFloorRanges(total, record) {
     if (!record.auto || !record.coverage?.length) return [];
-    const total = archive.messages.length;
-    if (record.anchor && anchorAt(archive, record.anchor.floor)?.value !== record.anchor.value) {
-        throw new Error('存档的已发楼层位置发生变化。请核对后手动处理。');
-    }
     const ranges = [];
     let cursor = record.coverage[0][0];
     for (const [first, last] of record.coverage) {
@@ -63,6 +59,13 @@ export function nextFloors(archive, record) {
     if (cursor <= total) ranges.push([cursor, total]);
     const count = ranges.reduce((sum, [first, last]) => sum + last - first + 1, 0);
     return count >= record.auto.threshold ? ranges : [];
+}
+
+export function nextFloors(archive, record) {
+    if (record.anchor && anchorAt(archive, record.anchor.floor)?.value !== record.anchor.value) {
+        throw new Error('存档的已发楼层位置发生变化。请核对后手动处理。');
+    }
+    return newFloorRanges(archive.messages.length, record);
 }
 
 export function fingerprint(value) {
