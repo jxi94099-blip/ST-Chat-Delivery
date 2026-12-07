@@ -1,4 +1,4 @@
-import { anchorAt, archiveDefaults, floorLabel, makeDelivery, nextFloors, selectFloors } from './archive.mjs';
+import { anchorAt, archiveDefaults, attachmentStem, floorLabel, makeDelivery, nextFloors, renameAttachments, selectFloors } from './archive.mjs';
 import { parsePostLink, postLink, sendDiscord, validateRequest, webhookId } from './discord.mjs';
 import { archiveKey, bare, context, currentScope, hostJson, id, listArchives, loadArchive, newId, pluginPath, scopeKey } from './host.mjs';
 import { emptyRecord, openLedger, recordSuccess, saveRecord } from './ledger.mjs';
@@ -41,10 +41,14 @@ function mount() {
   <label class="cd-check"><input type="checkbox" data-cd="attach"> 同时附上完整酒馆存档（JSONL）</label>
   <button type="button" data-cd="preview">生成预览</button>
 </fieldset>
-<section class="cd-block" data-cd="draft" hidden><h3>待投递内容</h3><div data-cd="draft-list"></div><button type="button" data-cd="send">投递到 Discord</button></section>
+<section class="cd-block" data-cd="draft" hidden><h3>待投递内容</h3>
+  <p class="cd-note">附件文件名可留空。填写后，正文和 JSONL 使用同一名称，各自保留扩展名。</p>
+  <div data-cd="draft-list"></div><button type="button" data-cd="send">投递到 Discord</button>
+</section>
 <section class="cd-block" data-cd="automatic" hidden><h3>自动续更</h3><p data-cd="auto-description"></p>
   <div class="cd-grid"><label class="cd-check"><input type="checkbox" data-cd="auto"> 启用自动续更</label>
-  <label>累计新增楼数<input type="number" min="1" max="1000000" step="1" value="20" data-cd="threshold"></label></div>
+  <label>累计新增楼数<input type="number" min="1" max="1000000" step="1" value="20" data-cd="threshold"></label>
+  <label>续更文件名前缀<input data-cd="auto-name" placeholder="留空使用存档名" spellcheck="false"></label></div>
   <button type="button" data-cd="save-auto">保存续更设置</button>
   <p class="cd-note">保存时使用当前的正文格式和筛选设置，续更会回到同一帖。</p>
 </section>`;
@@ -193,6 +197,7 @@ function mount() {
         refs['auto-description'].textContent = file;
         refs.auto.checked = Boolean(record.auto);
         refs.threshold.value = record.auto?.threshold ?? 20;
+        refs['auto-name'].value = record.auto?.attachmentName ?? '';
     }
 
     async function refresh() {
@@ -226,8 +231,12 @@ function mount() {
         refs['draft-list'].replaceChildren();
         for (const item of draft) {
             const details = make('details');
-            const label = item.error ? `${item.file} · ${item.error}` : item.duplicate ? `${item.file} · 相同附件已投递` : `${item.file} · ${item.delivery.chapters} 章 · ${item.delivery.files.map(file => file.name).join(' + ')}`;
-            details.append(make('summary', label));
+            const summary = make('summary');
+            summary.textContent = draftLabel(item);
+            details.append(summary);
+            const row = make('div');
+            row.className = 'cd-preview-item';
+            row.append(details);
             if (!item.error) {
                 if (item.reset) details.append(make('p', '已发楼层位置发生变化。本次发送成功后从所选范围重新记录续更进度。'));
                 const link = receiptLink(item.record.receipt, '目标帖子');
@@ -240,11 +249,54 @@ function mount() {
                     details.addEventListener('toggle', () => { if (details.open && !frame.hasAttribute('srcdoc')) frame.srcdoc = body.text; });
                     details.append(frame);
                 } else details.append(make('pre', body.text));
+                const field = make('label', '附件文件名');
+                field.className = 'cd-filename';
+                const input = make('input');
+                input.type = 'text';
+                input.spellcheck = false;
+                input.placeholder = '留空使用默认名称';
+                input.setAttribute('aria-label', `${item.file}的附件文件名`);
+                const notice = make('p');
+                notice.className = 'cd-note';
+                notice.setAttribute('role', 'status');
+                let renameTimer;
+                item.updateFilename = () => {
+                    clearTimeout(renameTimer);
+                    if (item.nameValue === input.value) return;
+                    item.nameValue = input.value;
+                    try {
+                        item.delivery = renameAttachments(item.originalDelivery, input.value);
+                        item.duplicate = !item.reset && item.record.signatures.includes(item.delivery.signature);
+                        input.removeAttribute('aria-invalid');
+                        item.nameError = '';
+                        summary.textContent = draftLabel(item);
+                    } catch (error) {
+                        item.nameError = error.message;
+                        input.setAttribute('aria-invalid', 'true');
+                    }
+                    notice.textContent = item.nameError;
+                    notice.hidden = !item.nameError;
+                    refs.send.disabled = draft.some(value => value.nameError) || !draft.some(value => !value.error && !value.duplicate);
+                };
+                input.addEventListener('input', () => {
+                    clearTimeout(renameTimer);
+                    renameTimer = setTimeout(() => { if (row.isConnected) item.updateFilename(); }, 180);
+                });
+                input.addEventListener('change', item.updateFilename);
+                field.append(input);
+                notice.hidden = true;
+                row.append(field, notice);
             }
-            refs['draft-list'].append(details);
+            refs['draft-list'].append(row);
         }
         refs.draft.hidden = !draft.length;
         refs.send.disabled = !draft.some(item => !item.error && !item.duplicate);
+    }
+
+    function draftLabel(item) {
+        if (item.error) return `${item.file} · ${item.error}`;
+        const attachments = item.delivery.files.map(file => file.name).join(' + ');
+        return `${item.file} · ${item.delivery.chapters} 章 · ${attachments}${item.duplicate ? ' · 相同附件已投递' : ''}`;
     }
 
     async function preview() {
@@ -265,7 +317,8 @@ function mount() {
                 const delivery = makeDelivery(file, archive, ranges, config);
                 if (!delivery) throw new Error('所选范围经过筛选后没有正文。');
                 const reset = Boolean(record.anchor && anchorAt(archive, record.anchor.floor)?.value !== record.anchor.value);
-                items.push({ file, key, record, integrity: archive.integrity, reset, duplicate: !reset && record.signatures.includes(delivery.signature), delivery });
+                items.push({ file, key, record, integrity: archive.integrity, reset,
+                    duplicate: !reset && record.signatures.includes(delivery.signature), delivery, originalDelivery: delivery, nameValue: '' });
             } catch (error) {
                 items.push({ file, error: error.message });
             }
@@ -332,6 +385,8 @@ function mount() {
 
     async function sendDraft() {
         if (scopeKey(scope) !== scopeKey(currentScope())) throw new Error('当前聊天已切换，请重新预览。');
+        for (const item of draft) item.updateFilename?.();
+        if (draft.some(item => item.nameError)) throw new Error('请检查附件文件名。');
         const items = draft.filter(item => !item.error && !item.duplicate);
         if (!items.length) return;
         clearDraft();
@@ -456,7 +511,9 @@ function mount() {
         const threshold = Number(refs.threshold.value);
         if (refs.auto.checked && (!Number.isInteger(threshold) || threshold < 1 || threshold > 1000000)) throw new Error('请填写 1 至 1000000 之间的楼数。');
         const config = options();
-        const auto = refs.auto.checked ? { threshold, options: config } : undefined;
+        const attachmentName = refs['auto-name'].value.trim();
+        if (refs.auto.checked) attachmentStem(attachmentName);
+        const auto = refs.auto.checked ? { threshold, options: config, attachmentName } : undefined;
         saveRecord(state, key, { ...record, auto, failure: undefined });
         ledger.write(state);
         drawArchives();
@@ -479,8 +536,9 @@ function mount() {
             if (generating || scopeKey(currentScope()) !== key) return;
             const ranges = nextFloors(archive, record);
             if (!ranges.length) return;
-            const delivery = makeDelivery(active.current, archive, ranges, record.auto.options);
-            if (delivery) {
+            const generated = makeDelivery(active.current, archive, ranges, record.auto.options);
+            if (generated) {
+                const delivery = renameAttachments(generated, record.auto.attachmentName ?? '', true);
                 await deliver({ file: active.current, key, record, integrity: archive.integrity, delivery });
                 if (dialog.open) drawArchives();
             }

@@ -4,7 +4,7 @@ import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { setTimeout as wait } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
-import { anchorAt, archiveDefaults, makeDelivery, nextFloors, readArchive, selectFloors } from '../client/archive.mjs';
+import { anchorAt, archiveDefaults, makeDelivery, nextFloors, readArchive, renameAttachments, selectFloors } from '../client/archive.mjs';
 import { sendDiscord, validateRequest } from '../client/discord.mjs';
 import { archiveKey, currentScope, listArchives, loadArchive } from '../client/host.mjs';
 import { emptyRecord, recordSuccess } from '../client/ledger.mjs';
@@ -56,6 +56,22 @@ test('续更 uses confirmed floors, fills gaps and detects a shifted anchor', ()
     const recovered = recordSuccess({ ...sent, pending: { ranges: [[4, 5]], signature: 'new', reset: true, anchor: anchorAt(changed, 5) } }, sent.receipt);
     assert.deepEqual(recovered.coverage, [[4, 5]]);
     assert.equal(recovered.anchor.floor, 5);
+});
+
+test('custom file names use the selected extensions and automatic deliveries retain the range', () => {
+    const jsonl = source(user('风停了。'), role('她走出船舱。'));
+    const archive = readArchive(jsonl);
+    const generated = makeDelivery('原存档名', archive, [[2, 2]], settings({ format: 'html', attach: true }));
+    const named = renameAttachments(generated, ' 海岛日记.txt ');
+    assert.deepEqual(named.files.map(file => file.name), ['海岛日记.html', '海岛日记.jsonl']);
+    assert.equal(named.files[0].text, generated.files[0].text);
+    assert.equal(named.files[1].text, jsonl);
+    assert.notEqual(named.signature, generated.signature);
+    assert.equal(renameAttachments(generated, ''), generated);
+    assert.deepEqual(renameAttachments(generated, '海岛日记', true).files.map(file => file.name), ['海岛日记_2.html', '海岛日记_完整存档_2楼.jsonl']);
+    for (const bad of ['海岛/日记', '海岛日记.', 'CON.txt', '.html', '海'.repeat(73)]) {
+        assert.throws(() => renameAttachments(generated, bad), /文件名/);
+    }
 });
 
 test('酒馆 adapter keeps archive scope and uses current helper without changing the raw backup', async () => {

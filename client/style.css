@@ -83,7 +83,8 @@
 #chat-delivery .cd-archive { padding: .25rem .15rem; }
 #chat-delivery .cd-archive + .cd-archive { border-block-start: 1px solid var(--SmartThemeBorderColor, GrayText); }
 #chat-delivery .cd-archives { max-block-size: min(16rem, 38dvh); overflow: auto; margin-block-start: .35rem; }
-#chat-delivery [data-cd=draft-list] details + details { margin-block-start: .5rem; }
+#chat-delivery .cd-preview-item + .cd-preview-item { margin-block-start: .65rem; padding-block-start: .65rem; border-block-start: 1px solid var(--SmartThemeBorderColor, GrayText); }
+#chat-delivery .cd-filename { display: block; margin-block: .4rem; }
 #chat-delivery [data-cd=send] { margin-block-start: .6rem; }
 #chat-delivery pre { white-space: pre-wrap; overflow-wrap: anywhere; max-block-size: 18rem; overflow: auto; }
 #chat-delivery iframe { display: block; inline-size: 100%; block-size: min(26rem, 58dvh); border: 1px solid GrayText; margin-block: .4rem; }

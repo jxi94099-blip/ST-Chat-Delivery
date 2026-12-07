@@ -120,6 +120,28 @@ function fileStem(name) {
     return Array.from(name.replace(/[<>:"/\\|?*\u0000-\u001f]/g, '_').replace(/[. ]+$/g, '').trim()).slice(0, 72).join('') || '聊天记录';
 }
 
+export function attachmentStem(input) {
+    const trimmed = input.trim();
+    if (!trimmed) return '';
+    const stem = trimmed.replace(/\.(txt|html|jsonl)$/i, '');
+    if (!stem || /[<>:"/\\|?*\u0000-\u001f\u007f]|[. ]$/.test(stem) ||
+        /^(con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:\.|$)/i.test(stem)) {
+        throw new Error('文件名不能包含 / \\ : * ? " < > |、以点或空格结尾，或使用系统保留名称。');
+    }
+    if (Array.from(stem).length > 72) throw new Error('文件名最多 72 个字符。');
+    return stem;
+}
+
+export function renameAttachments(delivery, input, keepRange = false) {
+    const stem = attachmentStem(input);
+    if (!stem) return delivery;
+    const files = delivery.files.map(file => ({
+        ...file,
+        name: stem + (keepRange ? file.name.slice(delivery.stem.length) : file.name.slice(file.name.lastIndexOf('.'))),
+    }));
+    return { ...delivery, files, signature: fingerprint(JSON.stringify(files)) };
+}
+
 export function makeDelivery(title, archive, ranges, options) {
     const hidden = hiddenTags(options.tags);
     const chapters = [];
@@ -156,5 +178,5 @@ ${chapters.map(chapter => `<article id="chapter-${chapter.floor}"><h2>${chapterN
     const floorSuffix = ranges.length === 1 ? label : `${ranges[0][0]}–${ranges.at(-1)[1]}_选段`;
     const files = [{ name: `${stem}_${floorSuffix}.${options.format}`, text: body }];
     if (options.attach) files.push({ name: `${stem}_完整存档_${archive.messages.length}楼.jsonl`, text: archive.jsonl });
-    return { text, files, chapters: chapters.length, label, signature: fingerprint(JSON.stringify(files)), ranges, anchor: anchorAt(archive, ranges.at(-1)[1]) };
+    return { text, files, stem, chapters: chapters.length, label, signature: fingerprint(JSON.stringify(files)), ranges, anchor: anchorAt(archive, ranges.at(-1)[1]) };
 }
