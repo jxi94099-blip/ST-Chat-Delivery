@@ -79,14 +79,16 @@ test('酒馆 adapter keeps archive scope and uses current helper without changin
     const group = currentScope(ctx);
     assert.deepEqual(await listArchives(group, ctx), ['现场', '历史']);
     const jsonl = JSON.stringify({ mes: '海岛', is_user: false });
-    const api = async (path, body) => {
+    const api = async (path, options) => {
         assert.equal(path, '/api/chats/export');
+        assert.equal(options.method, 'POST');
+        const body = JSON.parse(options.body);
         assert.equal(body.format, 'jsonl');
         assert.equal(body.is_group, true);
-        return { result: jsonl };
+        return Response.json({ result: jsonl });
     };
     const helper = { getChatMessages: () => [{ message: '海岛', role: 'assistant', message_id: 0 }] };
-    assert.equal((await loadArchive(group, '现场', { ctx, request: api, helper })).jsonl, jsonl);
+    assert.equal((await loadArchive(group, '现场', { ctx, fetcher: api, helper })).jsonl, jsonl);
     const solo = currentScope({ characterId: 0, characters: [{ avatar: '海岛.png', chat: '现场' }] });
     assert.notEqual(archiveKey(solo, '现场'), archiveKey(group, '现场'));
     assert.deepEqual(await listArchives(solo, {}, async (path, body) => {
@@ -94,6 +96,31 @@ test('酒馆 adapter keeps archive scope and uses current helper without changin
         assert.equal(body.avatar_url, '海岛.png');
         return [{ file_id: '旧档' }, { file_name: '现场.jsonl' }];
     }), ['现场', '旧档']);
+});
+
+test('Luker NDJSON export can be previewed and reattached without rewriting the file', async () => {
+    const jsonl = `${source(user('启航。'), { ...role('潮水退了。'), swipes: ['潮水退了。', '涨潮了。'], swipe_id: 0 })}\n`;
+    const ctx = { characterId: 0, characters: [{ avatar: '海岛.png', chat: '当前档' }] };
+    const scope = currentScope(ctx);
+    const fetcher = async (path, options) => {
+        assert.equal(path, '/api/chats/export');
+        const body = JSON.parse(options.body);
+        assert.equal(body.file, '历史档.jsonl');
+        assert.equal(body.avatar_url, '海岛.png');
+        assert.equal(body.is_group, false);
+        return new Response(jsonl, { headers: {
+            'Content-Type': 'application/x-ndjson; charset=utf-8', 'Content-Disposition': 'attachment; filename="archive.jsonl"',
+        } });
+    };
+    const archive = await loadArchive(scope, '历史档', { ctx, fetcher });
+    assert.equal(archive.integrity, 'sample');
+    assert.equal(archive.messages.length, 2);
+    const delivery = makeDelivery('历史档', archive, [[2, 2]], settings({ attach: true }));
+    assert.match(delivery.files[0].text, /潮水退了。/);
+    assert.doesNotMatch(delivery.files[0].text, /启航。|涨潮了。/);
+    assert.equal(delivery.files[1].text, jsonl);
+    const htmlResponse = async () => new Response('<!doctype html><title>Login</title>', { headers: { 'Content-Type': 'text/html' } });
+    await assert.rejects(() => loadArchive(scope, '历史档', { ctx, fetcher: htmlResponse }), /返回了网页/);
 });
 
 test('Discord uses forum creation first and returns both attachments to the same thread on续更', async () => {

@@ -26,11 +26,15 @@ export function scopeKey(scope) {
     return scope ? archiveKey(scope, scope.current) : '';
 }
 
-export async function hostJson(path, body, fetcher = fetch) {
-    const response = await fetcher(path, {
+function hostRequest(path, body, fetcher) {
+    return fetcher(path, {
         method: body === undefined ? 'GET' : 'POST', headers: context()?.getRequestHeaders?.() ?? { 'Content-Type': 'application/json' },
         body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(18000), redirect: 'error',
     });
+}
+
+export async function hostJson(path, body, fetcher = fetch) {
+    const response = await hostRequest(path, body, fetcher);
     const data = await response.json().catch(() => null);
     if (!response.ok || data === null) {
         const error = new Error(path.startsWith(pluginPath) && data?.error ? data.error : `酒馆接口响应异常（HTTP ${response.status}）。`);
@@ -38,6 +42,20 @@ export async function hostJson(path, body, fetcher = fetch) {
         throw error;
     }
     return data;
+}
+
+async function exportChatJsonl(body, fetcher) {
+    const response = await hostRequest('/api/chats/export', body, fetcher);
+    const failure = message => Object.assign(new Error(message), { status: response.status });
+    if (!response.ok) throw failure(`无法导出酒馆存档（HTTP ${response.status}）。`);
+
+    const contentType = response.headers.get('Content-Type')?.split(';', 1)[0].trim().toLowerCase();
+    // Luker returns the JSONL attachment directly. SillyTavern and older Luker versions wrap it in JSON.
+    if (contentType === 'application/x-ndjson') return response.text();
+    if (contentType === 'text/html') throw failure('酒馆返回了网页。请检查登录状态或反向代理的聊天导出路由。');
+    const exported = await response.json().catch(() => null);
+    if (typeof exported?.result !== 'string') throw failure('酒馆导出接口未返回可导入的 JSONL。');
+    return exported.result;
 }
 
 export async function checkVpsConnection(request = hostJson) {
@@ -67,14 +85,13 @@ export async function listArchives(scope, ctx = context(), request = hostJson) {
     return [...new Set([scope.current, ...files].filter(Boolean))];
 }
 
-export async function loadArchive(scope, file, { request = hostJson, helper = globalThis.TavernHelper, ctx = context() } = {}) {
+export async function loadArchive(scope, file, { fetcher = fetch, helper = globalThis.TavernHelper, ctx = context() } = {}) {
     // The host export keeps recoverable metadata and works without switching active chats.
-    const exported = await request('/api/chats/export', {
+    const jsonl = await exportChatJsonl({
         is_group: scope.kind === 'group', avatar_url: scope.kind === 'solo' ? scope.owner : undefined,
         file: `${file}.jsonl`, exportfilename: `${file}.jsonl`, format: 'jsonl',
-    });
-    if (typeof exported.result !== 'string') throw new Error('酒馆未返回可导入的 JSONL。');
-    const archive = readArchive(exported.result);
+    }, fetcher);
+    const archive = readArchive(jsonl);
     if (archiveKey(scope, file) !== scopeKey(currentScope(ctx)) || typeof helper?.getChatMessages !== 'function') return archive;
     try {
         const live = await helper.getChatMessages('0-{{lastMessageId}}');
