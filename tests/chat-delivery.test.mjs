@@ -1,0 +1,170 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { dirname, join, resolve } from 'node:path';
+import { setTimeout as wait } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
+import { anchorAt, archiveDefaults, makeDelivery, nextFloors, readArchive, selectFloors } from '../client/archive.mjs';
+import { sendDiscord, validateRequest } from '../client/discord.mjs';
+import { archiveKey, currentScope, listArchives, loadArchive } from '../client/host.mjs';
+import { emptyRecord, recordSuccess } from '../client/ledger.mjs';
+import { exit, init } from '../server/index.mjs';
+
+const user = mes => ({ is_user: true, mes });
+const role = mes => ({ is_user: false, mes });
+const source = (...messages) => [{ chat_metadata: { integrity: 'sample' } }, ...messages].map(JSON.stringify).join('\n');
+const settings = patch => ({ ...archiveDefaults, ...patch });
+const guildId = '100000000000000001';
+const threadId = '100000000000000002';
+const messageId = '100000000000000003';
+const hookId = '100000000000000004';
+const webhook = `https://discord.com/api/webhooks/${hookId}/${'x'.repeat(40)}`;
+const request = { webhook, title: '海上航行', summary: '1–2 楼', files: [{ name: '海上航行.html', text: '<p>海面</p>' }, { name: '海上航行.jsonl', text: source(role('海面')) }] };
+
+test('HTML/TXT share filtering, preserve source floor numbers and attach the untouched archive', () => {
+    const jsonl = source(user('先系绳子'), role('甲板<秘密>藏起来<秘密>第二层</秘密>别发</秘密>。<!--注释--> <img src=x onerror=alert(1)>'),
+        { is_system: true, is_user: false, mes: '系统提示' }, user('下一楼'), role('第二段'));
+    const archive = readArchive(jsonl);
+    const ranges = selectFloors('1 - 4', archive.messages.length);
+    const delivery = makeDelivery('<标题>', archive, ranges, settings({ format: 'html', attach: true, tags: '<秘密>', mergeUser: true }));
+    assert.equal(delivery.chapters, 2);
+    assert.deepEqual(delivery.files.map(file => file.name.split('.').at(-1)), ['html', 'jsonl']);
+    assert.equal(delivery.files[1].text, jsonl);
+    assert.match(delivery.files[0].text, /href="#chapter-1"/);
+    assert.match(delivery.files[0].text, /&lt;标题&gt;/);
+    assert.match(delivery.files[0].text, /先系绳子\n\n甲板。 &lt;img/);
+    assert.match(delivery.files[0].text, /第 4 章/);
+    assert.doesNotMatch(delivery.files[0].text, /藏起来|第二层|别发|注释|系统提示|<img/);
+    const textOnly = makeDelivery('存档', archive, ranges, settings({ role: 'user', mergeUser: true }));
+    assert.equal(textOnly.chapters, 2);
+    assert.equal(textOnly.files.length, 1);
+    assert.doesNotMatch(textOnly.text, /甲板/);
+    assert.equal(makeDelivery('存档', archive, [[3, 3]], settings()), null);
+    assert.throws(() => selectFloors('1,9', archive.messages.length), /楼层/);
+});
+
+test('续更 uses confirmed floors, fills gaps and detects a shifted anchor', () => {
+    const archive = readArchive(source(...Array.from({ length: 8 }, (_, i) => role(`正文 ${i + 1}`))));
+    const delivery = makeDelivery('存档', archive, [[2, 3], [6, 6]], settings());
+    const pending = { ...delivery, id: 'sample' };
+    const original = { ...emptyRecord(), auto: { threshold: 4 }, pending };
+    const sent = recordSuccess(original, { guildId, threadId, messageId });
+    assert.deepEqual(nextFloors(archive, sent), [[4, 5], [7, 8]]);
+    assert.deepEqual(nextFloors(archive, { ...sent, auto: { threshold: 5 } }), []);
+    const changed = readArchive(source(...Array.from({ length: 8 }, (_, i) => role(`楼层已变化 ${i}`))));
+    assert.throws(() => nextFloors(changed, sent), /已发楼层/);
+    const recovered = recordSuccess({ ...sent, pending: { ranges: [[4, 5]], signature: 'new', reset: true, anchor: anchorAt(changed, 5) } }, sent.receipt);
+    assert.deepEqual(recovered.coverage, [[4, 5]]);
+    assert.equal(recovered.anchor.floor, 5);
+});
+
+test('酒馆 adapter keeps archive scope and uses current helper without changing the raw backup', async () => {
+    const ctx = { groupId: 'group-1', groups: [{ id: 'group-1', name: '海岛队', chat_id: '现场', chats: ['历史.jsonl', '现场'] }] };
+    const group = currentScope(ctx);
+    assert.deepEqual(await listArchives(group, ctx), ['现场', '历史']);
+    const jsonl = JSON.stringify({ mes: '海岛', is_user: false });
+    const api = async (path, body) => {
+        assert.equal(path, '/api/chats/export');
+        assert.equal(body.format, 'jsonl');
+        assert.equal(body.is_group, true);
+        return { result: jsonl };
+    };
+    const helper = { getChatMessages: () => [{ message: '海岛', role: 'assistant', message_id: 0 }] };
+    assert.equal((await loadArchive(group, '现场', { ctx, request: api, helper })).jsonl, jsonl);
+    const solo = currentScope({ characterId: 0, characters: [{ avatar: '海岛.png', chat: '现场' }] });
+    assert.notEqual(archiveKey(solo, '现场'), archiveKey(group, '现场'));
+    assert.deepEqual(await listArchives(solo, {}, async (path, body) => {
+        assert.equal(path, '/api/characters/chats');
+        assert.equal(body.avatar_url, '海岛.png');
+        return [{ file_id: '旧档' }, { file_name: '现场.jsonl' }];
+    }), ['现场', '旧档']);
+});
+
+test('Discord uses forum creation first and returns both attachments to the same thread on续更', async () => {
+    const calls = [];
+    const fetcher = async (url, options) => {
+        calls.push({ url: new URL(url), options });
+        return Response.json(options.method === 'POST' ? { id: messageId, channel_id: threadId } : { guild_id: guildId });
+    };
+    const first = await sendDiscord(request, { fetcher });
+    assert.deepEqual(first, { state: 'sent', receipt: { guildId, threadId, messageId, webhookId: hookId } });
+    const upload = calls[1];
+    const { thread_name, allowed_mentions } = JSON.parse(upload.options.body.get('payload_json'));
+    assert.equal(thread_name, request.title);
+    assert.deepEqual(allowed_mentions.parse, []);
+    assert.equal(upload.url.searchParams.get('wait'), 'true');
+    assert.equal(upload.options.body.get('files[0]').name, request.files[0].name);
+    assert.equal(await upload.options.body.get('files[1]').text(), request.files[1].text);
+    await sendDiscord({ ...request, guildId, threadId }, { fetcher });
+    assert.equal(calls[2].url.searchParams.get('thread_id'), threadId);
+    assert.equal(JSON.parse(calls[2].options.body.get('payload_json')).thread_name, undefined);
+    assert.throws(() => validateRequest({ ...request, webhook: webhook.replace('discord.com', 'example.test') }), /Webhook/);
+});
+
+test('Discord retries explicit rate limits but never retries a potentially accepted upload', async () => {
+    let posts = 0;
+    const result = await sendDiscord({ ...request, guildId, threadId }, {
+        sleep: async () => {},
+        fetcher: async () => {
+            posts++;
+            if (posts === 1) return Response.json({ retry_after: 0.1 }, { status: 429 });
+            throw new TypeError('connection dropped after send');
+        },
+    });
+    assert.equal(posts, 2);
+    assert.equal(result.state, 'unknown');
+});
+
+function fakeRouter() {
+    const handlers = {};
+    const router = { get: (path, fn) => { handlers[`get ${path}`] = fn; }, post: (path, fn) => { handlers[`post ${path}`] = fn; } };
+    async function call(route, { root, ...request } = {}) {
+        const response = { code: 200, set() {}, status(code) { this.code = code; return this; }, json(body) { this.body = body; return this; } };
+        await handlers[route]({ user: root ? { directories: { root } } : undefined, ...request }, response);
+        return response;
+    }
+    return { router, call };
+}
+
+test('VPS persists queue jobs across shutdown, prevents replays and isolates accounts', async t => {
+    const testDirectory = dirname(fileURLToPath(import.meta.url));
+    const storage = await mkdtemp(join(testDirectory, '.queue-test-'));
+    const firstId = '1'.repeat(32);
+    const secondId = '2'.repeat(32);
+    const interruptedId = '3'.repeat(32);
+    const root = 'alice';
+    const { router, call } = fakeRouter();
+    const receipt = { threadId, guildId, messageId, webhookId: hookId };
+    const uploads = [];
+    let unblock;
+    const paused = new Promise(resolve => { unblock = resolve; });
+    t.after(async () => {
+        unblock();
+        await exit();
+        assert.equal(dirname(resolve(storage)), testDirectory);
+        await rm(storage, { recursive: true, force: true });
+    });
+    await init(router, { storage, deliver: async item => { uploads.push(item.title); await paused; return { state: 'sent', receipt }; } });
+    assert.equal((await call('get /health')).code, 401);
+    assert.equal((await call('post /jobs', { root, body: { id: firstId, delivery: request } })).code, 202);
+    assert.equal((await call('post /jobs', { root, body: { id: secondId, delivery: { ...request, title: '续篇' } } })).code, 202);
+    assert.equal((await call('get /jobs/:id', { root: 'bob', params: { id: firstId } })).code, 404);
+    const stop = exit();
+    unblock();
+    await stop;
+    assert.deepEqual(uploads, [request.title]);
+    const profile = (await readdir(storage))[0];
+    const saved = await readFile(join(storage, profile, `${firstId}.json`), 'utf8');
+    assert.doesNotMatch(saved, /webhooks|海上航行/);
+    await writeFile(join(storage, profile, `${interruptedId}.json`), '{"state":"sending"}');
+    await init(router, { storage, deliver: async item => { uploads.push(item.title); return { state: 'sent', receipt }; } });
+    assert.equal((await call('get /jobs/:id', { root, params: { id: interruptedId } })).body.state, 'unknown');
+    for (let attempt = 0; attempt < 20; attempt++) {
+        const status = await call('get /jobs/:id', { root, params: { id: secondId } });
+        if (status.body.state === 'sent') break;
+        await wait(5);
+    }
+    assert.equal((await call('get /jobs/:id', { root, params: { id: secondId } })).body.state, 'sent');
+    assert.equal((await call('post /jobs', { root, body: { id: firstId, delivery: request } })).code, 202);
+    assert.deepEqual(uploads, [request.title, '续篇']);
+});

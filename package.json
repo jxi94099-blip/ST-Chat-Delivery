@@ -1,0 +1,8 @@
+{
+  "name": "st-chat-delivery",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "server/index.mjs",
+  "scripts": {"test": "node --test"}
+}

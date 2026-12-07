@@ -1,0 +1,9 @@
+{
+  "display_name": "聊天记录投递",
+  "loading_order": 100,
+  "js": "client/index.js",
+  "css": "client/style.css",
+  "author": "Codex",
+  "version": "0.1.0",
+  "auto_update": false
+}
